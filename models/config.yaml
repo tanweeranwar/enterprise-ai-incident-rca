@@ -1,0 +1,24 @@
+ollama:
+  base_url: http://localhost:11434
+  request_timeout_seconds: 300
+  development_model: qwen3:4b
+  options:
+    temperature: 0
+    num_ctx: 4096
+    num_predict: 800
+
+# Required evaluation families. Pull and run one at a time.
+# The 16 GB CPU-only laptop may struggle with gpt-oss:20b due to limited headroom.
+evaluation_models:
+  qwen:
+    tag: qwen3:4b
+    family: Qwen
+    execution: local
+  deepseek:
+    tag: deepseek-r1:1.5b
+    family: DeepSeek
+    execution: local
+  gpt_oss:
+    tag: gpt-oss:20b
+    family: OpenAI gpt-oss
+    execution: local_or_approved_hosted_open_weight_endpoint
