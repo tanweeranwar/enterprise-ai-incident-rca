@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import argparse
 import json
@@ -11,6 +11,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from eval.ollama_client import OllamaClient
+from eval.groq_client import GroqClient
 from registry.registry import PromptRegistry
 from schemas.incident import ClassificationOutput
 
@@ -76,7 +77,7 @@ Return only the corrected JSON object.
 
 
 def run_case(
-    client: OllamaClient,
+    client: Any,
     registry: PromptRegistry,
     model: str,
     version: str,
@@ -192,78 +193,159 @@ def run_case(
         predicted_evidence = set(final_output.get("evidence_ids", []))
         expected_evidence = set(expected.get("evidence_ids", []))
 
-        result["evidence_precision"] = (
-            len(predicted_evidence & expected_evidence)
-            / len(predicted_evidence)
-            if predicted_evidence else (
-                1.0 if not expected_evidence else 0.0
+        # Exclude cases where neither side identifies evidence.
+        if predicted_evidence or expected_evidence:
+            overlap = len(predicted_evidence & expected_evidence)
+
+            result["evidence_precision"] = (
+                overlap / len(predicted_evidence)
+                if predicted_evidence else 0.0
             )
-        )
-        result["evidence_recall"] = (
-            len(predicted_evidence & expected_evidence)
-            / len(expected_evidence)
-            if expected_evidence else (
-                1.0 if not predicted_evidence else 0.0
+
+            result["evidence_recall"] = (
+                overlap / len(expected_evidence)
+                if expected_evidence else 0.0
             )
-        )
+        else:
+            result["evidence_precision"] = None
+            result["evidence_recall"] = None
     else:
-        result["evidence_precision"] = 0.0
-        result["evidence_recall"] = 0.0
+        result["evidence_precision"] = None
+        result["evidence_recall"] = None
 
     return result
 
 
 def summarize(results: list[dict[str, Any]]) -> dict[str, Any]:
     count = len(results)
-    valid = [r for r in results if r["after_repair_valid"]]
-    latencies = [r["total_latency_seconds"] for r in results]
+
+    if not results:
+        return {
+            "cases": 0,
+            "first_pass_schema_validity": 0.0,
+            "after_repair_schema_validity": 0.0,
+            "category_accuracy_on_valid_outputs": 0.0,
+            "severity_accuracy_on_valid_outputs": 0.0,
+            "root_cause_status_accuracy_on_valid_outputs": 0.0,
+            "escalation_team_accuracy_on_valid_outputs": 0.0,
+            "classification_exact_match_accuracy": 0.0,
+            "evidence_evaluated_cases": 0,
+            "average_evidence_precision": None,
+            "average_evidence_recall": None,
+            "latency_p50_seconds": 0.0,
+            "latency_p95_seconds": 0.0,
+            "total_prompt_tokens": 0,
+            "total_output_tokens": 0,
+            "repair_attempts": 0,
+        }
+
+    valid = [
+        r for r in results
+        if r["after_repair_valid"]
+    ]
+
+    latencies = [
+        r["total_latency_seconds"]
+        for r in results
+    ]
 
     def accuracy(field: str) -> float:
         return round(
             sum(bool(r[field]) for r in valid) / len(valid), 4
         ) if valid else 0.0
 
+    # Exclude cases where neither prediction nor ground truth
+    # contains evidence IDs.
+    evidence_results = [
+        r for r in valid
+        if r.get("evidence_precision") is not None
+        and r.get("evidence_recall") is not None
+    ]
+
     ordered = sorted(latencies)
 
     return {
         "cases": count,
+
         "first_pass_schema_validity": round(
-            sum(r["first_pass_valid"] for r in results) / count, 4
+            sum(r["first_pass_valid"] for r in results) / count,
+            4
         ),
+
         "after_repair_schema_validity": round(
-            len(valid) / count, 4
+            len(valid) / count,
+            4
         ),
-        "category_accuracy_on_valid_outputs": accuracy("category_correct"),
-        "severity_accuracy_on_valid_outputs": accuracy("severity_correct"),
+
+        "category_accuracy_on_valid_outputs": accuracy(
+            "category_correct"
+        ),
+
+        "severity_accuracy_on_valid_outputs": accuracy(
+            "severity_correct"
+        ),
+
         "root_cause_status_accuracy_on_valid_outputs": accuracy(
             "root_cause_status_correct"
         ),
+
         "escalation_team_accuracy_on_valid_outputs": accuracy(
             "escalation_team_correct"
         ),
+
         "classification_exact_match_accuracy": accuracy(
             "classification_exact_match"
         ),
-        "average_evidence_precision": round(
-            statistics.mean(r["evidence_precision"] for r in valid), 4
-        ) if valid else 0.0,
-        "average_evidence_recall": round(
-            statistics.mean(r["evidence_recall"] for r in valid), 4
-        ) if valid else 0.0,
-        "latency_p50_seconds": round(
-            statistics.median(latencies), 3
-        ),
-        "latency_p95_seconds": round(
-            ordered[min(len(ordered) - 1, int(0.95 * len(ordered)))], 3
-        ),
-        "total_prompt_tokens": sum(r["prompt_tokens"] for r in results),
-        "total_output_tokens": sum(r["output_tokens"] for r in results),
-        "repair_attempts": sum(r["repair_attempted"] for r in results),
-    }
 
+        "evidence_evaluated_cases": len(evidence_results),
+
+        "average_evidence_precision": round(
+            statistics.mean(
+                r["evidence_precision"]
+                for r in evidence_results
+            ),
+            4
+        ) if evidence_results else None,
+
+        "average_evidence_recall": round(
+            statistics.mean(
+                r["evidence_recall"]
+                for r in evidence_results
+            ),
+            4
+        ) if evidence_results else None,
+
+        "latency_p50_seconds": round(
+            statistics.median(latencies),
+            3
+        ),
+
+        "latency_p95_seconds": round(
+            ordered[
+                min(
+                    len(ordered) - 1,
+                    int(0.95 * len(ordered))
+                )
+            ],
+            3
+        ),
+
+        "total_prompt_tokens": sum(
+            r["prompt_tokens"] for r in results
+        ),
+
+        "total_output_tokens": sum(
+            r["output_tokens"] for r in results
+        ),
+
+        "repair_attempts": sum(
+            r["repair_attempted"] for r in results
+        ),
+    }
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--provider", choices=["ollama", "groq"], default="ollama")
     parser.add_argument("--model", default="qwen3:8b")
     parser.add_argument(
         "--versions",
@@ -294,7 +376,10 @@ def main():
     if not cases:
         raise SystemExit("No evaluation cases selected.")
 
-    client = OllamaClient()
+    if args.provider == "groq":
+        client = GroqClient()
+    else:
+        client = OllamaClient()
     registry = PromptRegistry(ROOT / "registry" / "prompts")
 
     all_results = []
@@ -363,6 +448,7 @@ def main():
     pd.DataFrame(all_results).to_csv(csv_path, index=False)
 
     summary = {
+        "provider": args.provider,
         "model": args.model,
         "dataset_cases": len(cases),
         "temperature": 0,
